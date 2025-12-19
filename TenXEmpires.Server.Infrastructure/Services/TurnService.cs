@@ -210,6 +210,14 @@ public class TurnService : ITurnService
                 { ResourceTypes.Wheat, 0 },
                 { ResourceTypes.Iron, 0 }
             };
+            var overflowTotals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            {
+                { ResourceTypes.Wood, 0 },
+                { ResourceTypes.Stone, 0 },
+                { ResourceTypes.Wheat, 0 },
+                { ResourceTypes.Iron, 0 }
+            };
+            var storageCap = _gameSettings?.ResourceStorageCap ?? ResourceTypes.DefaultStorageCap;
             var producedUnitCodes = new List<string>();
             var productionDelayed = 0;
 
@@ -253,10 +261,8 @@ public class TurnService : ITurnService
                 city.Hp = Math.Min(city.MaxHp, city.Hp + increment);
                 if (city.Hp != before) regenApplied++;
                 // Harvest from city-owned tiles only and maybe auto-produce
-                HarvestCityResources(city, allUnits, harvestedTotals, tileStates);
-
-                // Auto-produce at most 1 unit/city/turn
-                productionDelayed += TryAutoProduceUnit(game, city, unitDefs, occupiedTileIds, producedUnitCodes);
+                HarvestCityResources(city, allUnits, harvestedTotals, overflowTotals, tileStates, storageCap);
+                // Manual production: no auto-produce for the human participant
             }
 
             await _context.SaveChangesAsync(cancellationToken);
@@ -272,6 +278,7 @@ public class TurnService : ITurnService
             {
                 regenAppliedCities = regenApplied,
                 harvested = harvestedTotals,
+                overflow = overflowTotals,
                 producedUnits = producedUnitCodes,
                 productionDelayed,
                 aiExecuted = false
@@ -306,6 +313,7 @@ public class TurnService : ITurnService
                 {
                     regenAppliedCities = regenApplied,
                     harvested = harvestedTotals,
+                    overflow = overflowTotals,
                     producedUnits = producedUnitCodes,
                     productionDelayed,
                     aiExecuted = true
@@ -386,6 +394,16 @@ public class TurnService : ITurnService
         {
             unit.HasActed = false;
             unit.UpdatedAt = DateTimeOffset.UtcNow;
+        }
+
+        // Reset city action flags for the next participant
+        var nextCities = await _context.Cities
+            .Where(c => c.GameId == game.Id && c.ParticipantId == nextParticipant.Id)
+            .ToListAsync(cancellationToken);
+
+        foreach (var city in nextCities)
+        {
+            city.HasActedThisTurn = false;
         }
 
         await _context.SaveChangesAsync(cancellationToken);
@@ -576,13 +594,21 @@ public class TurnService : ITurnService
                 { ResourceTypes.Wheat, 0 },
                 { ResourceTypes.Iron, 0 }
             };
+            var aiOverflow = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            {
+                { ResourceTypes.Wood, 0 },
+                { ResourceTypes.Stone, 0 },
+                { ResourceTypes.Wheat, 0 },
+                { ResourceTypes.Iron, 0 }
+            };
+            var storageCap = _gameSettings?.ResourceStorageCap ?? ResourceTypes.DefaultStorageCap;
 
             var allUnits = new List<Unit>();
             allUnits.AddRange(aiUnits);
             allUnits.AddRange(enemyUnits);
             foreach (var city in aiCities)
             {
-                HarvestCityResources(city, allUnits, aiHarvested, aiTileStates);
+                HarvestCityResources(city, allUnits, aiHarvested, aiOverflow, aiTileStates, storageCap);
                 productionDelayed += TryAutoProduceUnit(game, city, unitDefs, occupiedSet, producedByAi);
             }
 
@@ -619,7 +645,9 @@ public class TurnService : ITurnService
         City city,
         List<Unit> allUnits,
         Dictionary<string, int> harvestedTotals,
-        IReadOnlyDictionary<long, GameTileState> tileStates)
+        Dictionary<string, int> overflowTotals,
+        IReadOnlyDictionary<long, GameTileState> tileStates,
+        int storageCap)
     {
         foreach (var link in city.CityTiles)
         {
@@ -658,16 +686,45 @@ public class TurnService : ITurnService
                 _context.CityResources.Add(cr);
             }
 
-            cr.Amount += 1; // produce 1 per tile
-            tileState.ResourceAmount -= 1; // consume 1 from per-game tile stock
+            // Check storage cap before harvesting
+            if (cr.Amount >= storageCap)
+            {
+                // Resource at cap - track overflow, don't consume tile resource
+                if (overflowTotals.ContainsKey(tile.ResourceType))
+                    overflowTotals[tile.ResourceType] += 1;
+                else
+                    overflowTotals[tile.ResourceType] = 1;
 
-            if (harvestedTotals.ContainsKey(tile.ResourceType))
-            {
-                harvestedTotals[tile.ResourceType] += 1;
+                _logger.LogDebug(
+                    "City {CityId} at storage cap for {ResourceType}; skipping harvest from tile {TileId}",
+                    city.Id,
+                    tile.ResourceType,
+                    tile.Id);
+                continue;
             }
+
+            // Calculate how much can be harvested (partial harvest at cap boundary)
+            int potentialHarvest = 1; // Base harvest per tile
+            int availableStorage = storageCap - cr.Amount;
+            int actualHarvest = Math.Min(potentialHarvest, availableStorage);
+            int overflow = potentialHarvest - actualHarvest;
+
+            // Apply harvest
+            cr.Amount += actualHarvest;
+            tileState.ResourceAmount -= 1; // Always consume from tile
+
+            // Track totals
+            if (harvestedTotals.ContainsKey(tile.ResourceType))
+                harvestedTotals[tile.ResourceType] += actualHarvest;
             else
+                harvestedTotals[tile.ResourceType] = actualHarvest;
+
+            if (overflow > 0)
             {
-                harvestedTotals[tile.ResourceType] = 1;
+                if (overflowTotals.ContainsKey(tile.ResourceType))
+                    overflowTotals[tile.ResourceType] += overflow;
+                else
+                    overflowTotals[tile.ResourceType] = overflow;
             }
         }
     }
@@ -679,6 +736,11 @@ public class TurnService : ITurnService
         HashSet<long> occupiedTileIds,
         List<string> producedUnitCodes)
     {
+        if (city.HasActedThisTurn)
+        {
+            return 0;
+        }
+
         string? produceCode = null;
         int costAmount = 0;
         string? costResource = null;
@@ -749,6 +811,7 @@ public class TurnService : ITurnService
             var costCr = city.CityResources.First(r => r.ResourceType == costResource);
             costCr.Amount -= costAmount;
             producedUnitCodes.Add(produceCode);
+            city.HasActedThisTurn = true;
             return 0;
         }
 

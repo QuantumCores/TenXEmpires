@@ -61,6 +61,7 @@ export interface CityInStateDto {
   tileId: number
   row: number
   col: number
+  hasActed: boolean
 }
 
 export interface CityTileLinkDto {
@@ -135,6 +136,16 @@ export interface AttackUnitCommand {
 export interface AttackCityCommand {
   attackerUnitId: number
   targetCityId: number
+}
+
+export interface SpawnUnitCommand {
+  cityId: number
+  unitCode: string
+}
+
+export interface ExpandTerritoryCommand {
+  cityId: number
+  targetTileId: number
 }
 
 // Empty command type for end turn action
